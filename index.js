@@ -203,12 +203,14 @@ function scheduleReconnect(ms = 3000) {
 
 async function startWhatsApp() {
   const { state, saveCreds } = await useMongoAuthState(db.collection('wa_auth_state'));
+  console.log('Starting WhatsApp connection...');
   const { version } = await fetchLatestBaileysVersion();
+  console.log('Using WhatsApp Web version:', version.join('.'));
 
   sock = makeWASocket({
     version,
     auth: state,
-    logger: pino({ level: 'silent' }),
+    logger: pino({ level: 'error' }),
     browser: ['Ubuntu', 'Chrome', '20.0.04'],
   });
 
@@ -216,6 +218,7 @@ async function startWhatsApp() {
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     try {
+      if (connection) console.log('WhatsApp connection state:', connection);
       if (qr) {
         latestQr = await QRCode.toDataURL(qr);
         console.log('QR ready: open /qr?key=YOUR_API_KEY in a browser and scan it.');
@@ -228,6 +231,7 @@ async function startWhatsApp() {
       if (connection === 'close') {
         isConnected = false;
         const code = lastDisconnect?.error?.output?.statusCode;
+        console.log('WhatsApp closed. code:', code, '| reason:', lastDisconnect?.error?.message);
         if (code === DisconnectReason.loggedOut) {
           console.log('Logged out from the phone. Clearing session; a new QR will appear.');
           await db.collection('wa_auth_state').deleteMany({});
