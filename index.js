@@ -13,6 +13,7 @@ const {
   BufferJSON,
   proto,
   fetchLatestBaileysVersion,
+  Browsers,
 } = require('@whiskeysockets/baileys');
 
 // Secrets come ONLY from environment variables (never write them in this file; the repo is public)
@@ -190,6 +191,27 @@ async function issueOtp(key, extra, jid, checkExists) {
 }
 
 // ---------- WhatsApp connection ----------
+// WhatsApp rejects old Web versions with "405 Connection Failure". Use the newest of:
+// the version Baileys fetches, or this fallback. Override anytime with the WA_VERSION env var (e.g. 2.3000.1044015310).
+const FALLBACK_WA_VERSION = [2, 3000, 1044015310];
+const isNewer = (a, b) => {
+  for (let i = 0; i < 3; i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+  return false;
+};
+async function pickWaVersion() {
+  if (process.env.WA_VERSION) return process.env.WA_VERSION.split(/[.,]/).map(Number);
+  let best = FALLBACK_WA_VERSION;
+  try {
+    const { version } = await fetchLatestBaileysVersion();
+    if (isNewer(version, best)) best = version;
+  } catch (e) {
+    console.log('Could not fetch latest WhatsApp version:', e.message);
+  }
+  return best;
+}
+
+let failStreak = 0; // consecutive failed connection attempts (used for backoff)
+
 function scheduleReconnect(ms = 3000) {
   if (reconnectTimer) return;
   reconnectTimer = setTimeout(() => {
@@ -204,14 +226,14 @@ function scheduleReconnect(ms = 3000) {
 async function startWhatsApp() {
   const { state, saveCreds } = await useMongoAuthState(db.collection('wa_auth_state'));
   console.log('Starting WhatsApp connection...');
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await pickWaVersion();
   console.log('Using WhatsApp Web version:', version.join('.'));
 
   sock = makeWASocket({
     version,
     auth: state,
     logger: pino({ level: 'error' }),
-    browser: ['Ubuntu', 'Chrome', '20.0.04'],
+    browser: Browsers.macOS('Desktop'),
   });
 
   sock.ev.on('creds.update', saveCreds);
@@ -220,11 +242,13 @@ async function startWhatsApp() {
     try {
       if (connection) console.log('WhatsApp connection state:', connection);
       if (qr) {
+        failStreak = 0;
         latestQr = await QRCode.toDataURL(qr);
         console.log('QR ready: open /qr?key=YOUR_API_KEY in a browser and scan it.');
       }
       if (connection === 'open') {
         isConnected = true;
+        failStreak = 0;
         latestQr = null;
         console.log('WhatsApp connected. Session is stored in MongoDB.');
       }
@@ -236,7 +260,15 @@ async function startWhatsApp() {
           console.log('Logged out from the phone. Clearing session; a new QR will appear.');
           await db.collection('wa_auth_state').deleteMany({});
         }
-        scheduleReconnect();
+        failStreak += 1;
+        if (failStreak > 8) {
+          console.log('Too many failed connection attempts. Pausing 10 minutes to avoid getting the number flagged.');
+          failStreak = 0;
+          scheduleReconnect(10 * 60_000);
+        } else {
+          // gentle backoff: 3s, 6s, 12s ... up to 60s (never hammer WhatsApp)
+          scheduleReconnect(Math.min(60_000, 3000 * 2 ** (failStreak - 1)));
+        }
       }
     } catch (e) {
       console.error('connection.update error:', e.message);
