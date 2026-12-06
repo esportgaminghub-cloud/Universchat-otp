@@ -15,10 +15,29 @@ const {
   fetchLatestBaileysVersion,
 } = require('@whiskeysockets/baileys');
 
-const { MONGODB_URI, API_KEY, WA_NUMBER, FIREBASE_SERVICE_ACCOUNT } = process.env;
+// Secrets come ONLY from environment variables (never write them in this file; the repo is public)
+const clean = (v) =>
+  String(v || '')
+    .trim()
+    .replace(/^(MONGODB_URI|MONGO_URL|MONGODB_URL|API_KEY|WA_NUMBER)\s*=\s*/i, '') // pasted "NAME=" by mistake
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
+const MONGODB_URI = clean(process.env.MONGODB_URI || process.env.MONGO_URL || process.env.MONGODB_URL);
+const API_KEY = clean(process.env.API_KEY);
+const WA_NUMBER = clean(process.env.WA_NUMBER);
+const FIREBASE_SERVICE_ACCOUNT = process.env.FIREBASE_SERVICE_ACCOUNT;
+
 if (!MONGODB_URI || !API_KEY) {
   console.error('MONGODB_URI and API_KEY env vars are required');
   process.exit(1);
+}
+
+// Safe check line: shows the username, password LENGTH and host only (never the password)
+try {
+  const u = new URL(MONGODB_URI);
+  console.log(`Mongo check -> user: "${decodeURIComponent(u.username)}", password length: ${decodeURIComponent(u.password).length}, host: ${u.host}`);
+} catch {
+  console.log('Mongo check -> MONGODB_URI is not a valid URL (look for quotes, spaces or symbols)');
 }
 
 const OTP_TTL_MS = 5 * 60_000;
@@ -366,6 +385,9 @@ process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e))
     });
   });
 })().catch((err) => {
-  console.error('Fatal startup error:', err);
+  console.error('Fatal startup error:', err.message);
+  if (err.code === 8000 || /auth/i.test(err.message)) {
+    console.error('HINT: MongoDB rejected the username/password. Compare the "Mongo check" line above with the user in Atlas > Database Access (same project as your cluster), and use a letters-and-numbers-only password.');
+  }
   process.exit(1);
 });
