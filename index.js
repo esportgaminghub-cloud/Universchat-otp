@@ -1,41 +1,60 @@
+require('dotenv').config();
+const crypto = require('crypto');
+const express = require('express');
+const rateLimit = require('express-rate-limit');
+const { MongoClient } = require('mongodb');
+const pino = require('pino');
+const QRCode = require('qrcode');
 const {
   default: makeWASocket,
   DisconnectReason,
+  delay,
   initAuthCreds,
   BufferJSON,
   proto,
   fetchLatestBaileysVersion,
 } = require('@whiskeysockets/baileys');
-const { MongoClient } = require('mongodb');
-const express = require('express');
-const QRCode = require('qrcode');
-const crypto = require('crypto');
-const pino = require('pino');
 
-const MONGO_URL = process.env.MONGO_URL; // from MongoDB Atlas
-const API_KEY = process.env.API_KEY;     // your own secret password
-const PORT = process.env.PORT || 3000;
-
-if (!MONGO_URL || !API_KEY) {
-  console.error('Set MONGO_URL and API_KEY environment variables');
+const { MONGODB_URI, API_KEY, WA_NUMBER, FIREBASE_SERVICE_ACCOUNT } = process.env;
+if (!MONGODB_URI || !API_KEY) {
+  console.error('MONGODB_URI and API_KEY env vars are required');
   process.exit(1);
 }
 
-// never let a random error kill the server
-process.on('uncaughtException', (e) => console.error('uncaughtException:', e));
-process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e));
+const OTP_TTL_MS = 5 * 60_000;
+const COOLDOWN_MS = 60_000;
+const MAX_ATTEMPTS = 5;
 
-// ---------- WhatsApp session stored in MongoDB ----------
-async function useMongoAuthState(col) {
-  const write = (data, id) =>
-    col.replaceOne({ _id: id }, { _id: id, v: JSON.stringify(data, BufferJSON.replacer) }, { upsert: true });
-  const read = async (id) => {
-    const d = await col.findOne({ _id: id });
-    return d ? JSON.parse(d.v, BufferJSON.reviver) : null;
+// ---------- Firebase (optional, for push) ----------
+let admin = null;
+if (FIREBASE_SERVICE_ACCOUNT) {
+  admin = require('firebase-admin');
+  admin.initializeApp({ credential: admin.credential.cert(JSON.parse(FIREBASE_SERVICE_ACCOUNT)) });
+}
+
+// ---------- State ----------
+const mongoClient = new MongoClient(MONGODB_URI); // one client, reused
+let db;
+let sock = null;
+let isConnected = false;
+let latestQr = null;
+let reconnectTimer = null;
+
+// ---------- MongoDB auth state (keeps the WhatsApp login across restarts) ----------
+async function useMongoAuthState(collection) {
+  const writeData = (data, id) =>
+    collection.updateOne(
+      { _id: id },
+      { $set: { value: JSON.stringify(data, BufferJSON.replacer) } },
+      { upsert: true }
+    );
+  const readData = async (id) => {
+    const doc = await collection.findOne({ _id: id });
+    return doc ? JSON.parse(doc.value, BufferJSON.reviver) : null;
   };
-  const remove = (id) => col.deleteOne({ _id: id });
+  const removeData = (id) => collection.deleteOne({ _id: id });
 
-  const creds = (await read('creds')) || initAuthCreds();
+  const creds = (await readData('creds')) || initAuthCreds();
 
   return {
     state: {
@@ -45,191 +64,308 @@ async function useMongoAuthState(col) {
           const data = {};
           await Promise.all(
             ids.map(async (id) => {
-              let v = await read(`${type}-${id}`);
-              if (type === 'app-state-sync-key' && v) v = proto.Message.AppStateSyncKeyData.fromObject(v);
-              data[id] = v;
+              let val = await readData(`${type}-${id}`);
+              if (type === 'app-state-sync-key' && val) {
+                val = proto.Message.AppStateSyncKeyData.fromObject(val);
+              }
+              if (val) data[id] = val;
             })
           );
           return data;
         },
         set: async (data) => {
           const tasks = [];
-          for (const cat in data) {
-            for (const id in data[cat]) {
-              const v = data[cat][id];
-              const key = `${cat}-${id}`;
-              tasks.push(v ? write(v, key) : remove(key));
+          for (const category of Object.keys(data)) {
+            for (const id of Object.keys(data[category])) {
+              const val = data[category][id];
+              const key = `${category}-${id}`;
+              tasks.push(val ? writeData(val, key) : removeData(key));
             }
           }
           await Promise.all(tasks);
         },
       },
     },
-    saveCreds: () => write(creds, 'creds'),
+    saveCreds: () => writeData(creds, 'creds'),
   };
 }
 
-let sock;
-let lastQR = null;
-let connected = false;
-let lastStatus = 'starting...';
-let authCol;
-let starting = false;
+// ---------- Sequential send queue (anti-ban pacing) ----------
+const sendQueue = [];
+let processing = false;
 
-async function start() {
-  if (starting) return;
-  starting = true;
-  try {
-    const { state, saveCreds } = await useMongoAuthState(authCol);
-
-    let version;
+async function processQueue() {
+  if (processing) return;
+  processing = true;
+  while (sendQueue.length > 0) {
+    const { jid, text, checkExists, resolve, reject } = sendQueue.shift();
     try {
-      ({ version } = await fetchLatestBaileysVersion());
-      console.log('Using WA version', version.join('.'));
-    } catch (e) {
-      console.log('Could not fetch latest WA version, using default:', e.message);
+      if (!isConnected || !sock) throw new Error('WhatsApp is not connected');
+      if (checkExists) {
+        const [exists] = await sock.onWhatsApp(jid);
+        if (!exists?.exists) throw new Error('Number is not on WhatsApp');
+      }
+      await sock.sendPresenceUpdate('composing', jid);
+      await delay(2000 + Math.floor(Math.random() * 3000));
+      await sock.sendPresenceUpdate('paused', jid);
+      await sock.sendMessage(jid, { text });
+      resolve();
+      await delay(4000 + Math.floor(Math.random() * 3000)); // spacing between recipients
+    } catch (err) {
+      reject(err);
     }
+  }
+  processing = false;
+}
 
-    sock = makeWASocket({
-      ...(version ? { version } : {}),
-      auth: state,
-      logger: pino({ level: 'silent' }),
-      browser: ['Ubuntu', 'Chrome', '22.04'],
-      markOnlineOnConnect: false,
+function enqueueMessage(jid, text, checkExists) {
+  return new Promise((resolve, reject) => {
+    sendQueue.push({ jid, text, checkExists, resolve, reject });
+    processQueue();
+  });
+}
+
+// ---------- OTP helpers ----------
+const hashOtp = (otp) => crypto.createHmac('sha256', API_KEY).update(otp).digest('hex');
+const makeOtp = () => crypto.randomInt(100000, 1000000).toString();
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// Saves the hash FIRST, then sends. If sending fails, the OTP and cooldown are cleared.
+async function issueOtp(key, extra, jid, checkExists) {
+  const col = db.collection('otps');
+  const existing = await col.findOne({ _id: key });
+  if (existing?.cooldownUntil && existing.cooldownUntil > new Date()) {
+    const wait = Math.ceil((existing.cooldownUntil - Date.now()) / 1000);
+    throw new HttpError(429, `Wait ${wait}s before requesting another OTP`);
+  }
+  const otp = makeOtp();
+  await col.updateOne(
+    { _id: key },
+    {
+      $set: {
+        ...extra,
+        hash: hashOtp(otp),
+        attempts: 0,
+        expiresAt: new Date(Date.now() + OTP_TTL_MS),
+        cooldownUntil: new Date(Date.now() + COOLDOWN_MS),
+      },
+    },
+    { upsert: true }
+  );
+  try {
+    await enqueueMessage(
+      jid,
+      `Your UniversChat verification code is *${otp}*. It is valid for 5 minutes. Do not share it with anyone.`,
+      checkExists
+    );
+  } catch (err) {
+    await col.deleteOne({ _id: key });
+    throw err;
+  }
+}
+
+// ---------- WhatsApp connection ----------
+function scheduleReconnect(ms = 3000) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsApp().catch((e) => {
+      console.error('Reconnect failed:', e.message);
+      scheduleReconnect(10_000);
     });
+  }, ms);
+}
 
-    sock.ev.on('creds.update', saveCreds);
+async function startWhatsApp() {
+  const { state, saveCreds } = await useMongoAuthState(db.collection('wa_auth_state'));
+  const { version } = await fetchLatestBaileysVersion();
 
-    sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+  sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: 'silent' }),
+    browser: ['Ubuntu', 'Chrome', '20.0.04'],
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    try {
       if (qr) {
-        lastQR = qr;
-        lastStatus = 'QR ready - scan it';
-        console.log('QR ready');
+        latestQr = await QRCode.toDataURL(qr);
+        console.log('QR ready: open /qr?key=YOUR_API_KEY in a browser and scan it.');
       }
       if (connection === 'open') {
-        connected = true;
-        lastQR = null;
-        lastStatus = 'connected';
-        console.log('WhatsApp connected');
+        isConnected = true;
+        latestQr = null;
+        console.log('WhatsApp connected. Session is stored in MongoDB.');
       }
       if (connection === 'close') {
-        connected = false;
+        isConnected = false;
         const code = lastDisconnect?.error?.output?.statusCode;
-        const msg = lastDisconnect?.error?.message;
-        lastStatus = `closed (code ${code}: ${msg})`;
-        console.log('Connection closed, code:', code, msg);
-
         if (code === DisconnectReason.loggedOut) {
-          console.log('Logged out. Clearing session. Open /qr to scan again.');
-          await authCol.deleteMany({});
+          console.log('Logged out from the phone. Clearing session; a new QR will appear.');
+          await db.collection('wa_auth_state').deleteMany({});
         }
-        setTimeout(start, 5000);
+        scheduleReconnect();
       }
-    });
-  } catch (e) {
-    console.error('start() failed:', e);
-    lastStatus = 'start failed: ' + e.message;
-    setTimeout(start, 10000);
-  } finally {
-    starting = false;
-  }
+    } catch (e) {
+      console.error('connection.update error:', e.message);
+    }
+  });
+
+  // User-initiated flow: user sends "VERIFY <sessionId>" from the wa.me link
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+    for (const msg of messages) {
+      try {
+        if (msg.key.fromMe || !msg.message) continue;
+        const text = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+        const match = text.trim().match(/^VERIFY\s+([a-zA-Z0-9_-]{8,64})$/i);
+        if (!match) continue;
+
+        const sessionId = match[1];
+        const replyJid = msg.key.remoteJid;
+        // Newer WhatsApp may use @lid ids; the real phone is then in senderPn
+        const phoneJid =
+          msg.key.senderPn || (replyJid.endsWith('@s.whatsapp.net') ? replyJid : null);
+        const phone = phoneJid ? phoneJid.split('@')[0] : null;
+
+        const pending = await db.collection('wa_sessions').findOne({ _id: sessionId, status: 'pending' });
+        if (!pending) continue;
+
+        await issueOtp(sessionId, { phone }, replyJid, false);
+        await db.collection('wa_sessions').updateOne({ _id: sessionId }, { $set: { status: 'sent', phone } });
+      } catch (e) {
+        console.error('VERIFY handler error:', e.message);
+      }
+    }
+  });
 }
 
-// ---------- API ----------
+// ---------- HTTP ----------
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json());
+app.use(rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false }));
 
-const otps = new Map(); // phone -> { code, expires, tries, sentAt }
+const safeEqual = (a, b) => {
+  const x = Buffer.from(String(a || ''));
+  const y = Buffer.from(String(b || ''));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
 
-function auth(req, res, next) {
-  if (req.headers['x-api-key'] !== API_KEY) return res.status(401).json({ error: 'unauthorized' });
-  next();
-}
+// API key must be sent in the x-api-key header (never put it in your Android app)
+const requireKey = (req, res, next) =>
+  safeEqual(req.headers['x-api-key'], API_KEY) ? next() : res.status(401).json({ error: 'Unauthorized' });
 
-// keep-alive route for UptimeRobot
-app.get('/', (req, res) => res.send('ok'));
+const wrap = (fn) => (req, res) =>
+  fn(req, res).catch((err) => {
+    const status = err.status || 500;
+    if (status === 500) console.error(err);
+    res.status(status).json({ success: false, error: err.message });
+  });
 
-// status page: https://YOUR-APP.onrender.com/status?key=YOUR_API_KEY
-app.get('/status', (req, res) => {
-  if (req.query.key !== API_KEY) return res.status(401).send('unauthorized');
-  res.json({ connected, status: lastStatus, qrReady: !!lastQR });
+const cleanPhone = (v) => String(v || '').replace(/\D/g, '');
+
+// Keep-alive (point cron-job.org here every 10 minutes)
+app.get('/ping', (req, res) => res.json({ status: 'awake', whatsappConnected: isConnected }));
+
+// QR page: the only route that accepts the key in the URL
+app.get('/qr', (req, res) => {
+  if (!safeEqual(req.query.key, API_KEY)) return res.status(401).send('Unauthorized');
+  if (isConnected) return res.send('<h3>WhatsApp is connected. No scan needed.</h3>');
+  if (!latestQr) return res.status(503).send('<h3>QR not ready yet. Refresh in a few seconds.</h3>');
+  res.send(`<html><head><meta http-equiv="refresh" content="20"></head>
+    <body style="display:flex;flex-direction:column;align-items:center;font-family:sans-serif;margin-top:40px">
+    <h2>WhatsApp &rarr; Linked devices &rarr; Link a device</h2>
+    <img src="${latestQr}" width="300" height="300"/></body></html>`);
 });
 
-// scan QR in browser: https://YOUR-APP.onrender.com/qr?key=YOUR_API_KEY
-app.get('/qr', async (req, res) => {
-  if (req.query.key !== API_KEY) return res.status(401).send('unauthorized');
-  if (connected) return res.send('Already connected to WhatsApp');
-  if (!lastQR) return res.send(`QR not ready yet. Status: ${lastStatus}. This page refreshes itself.<meta http-equiv="refresh" content="5">`);
-  const img = await QRCode.toDataURL(lastQR);
-  res.send(`<meta http-equiv="refresh" content="20"><h3>Scan with WhatsApp > Linked devices</h3><img src="${img}" width="300">`);
-});
+// A) Direct OTP to a phone number (your backend calls this)
+app.post('/request-otp', requireKey, wrap(async (req, res) => {
+  const phone = cleanPhone(req.body.phone);
+  if (phone.length < 10) throw new HttpError(400, 'Valid phone required');
+  await issueOtp(phone, { phone }, `${phone}@s.whatsapp.net`, true);
+  res.json({ success: true });
+}));
 
-// link with a code instead of QR (easier on one phone):
-// https://YOUR-APP.onrender.com/pair?key=YOUR_API_KEY&phone=919876543210
-// then WhatsApp > Linked devices > Link a device > Link with phone number instead > type the code
-app.get('/pair', async (req, res) => {
-  if (req.query.key !== API_KEY) return res.status(401).send('unauthorized');
-  if (connected) return res.send('Already connected to WhatsApp');
-  const phone = String(req.query.phone || '').replace(/\D/g, '');
-  if (phone.length < 10) return res.status(400).send('add &phone=91XXXXXXXXXX (with country code)');
-  if (!sock) return res.status(503).send('not ready, try again in 10 seconds');
-  try {
-    const code = await sock.requestPairingCode(phone);
-    res.send(`<h2>Your pairing code: ${code}</h2><p>WhatsApp > Linked devices > Link a device > Link with phone number instead</p>`);
-  } catch (e) {
-    res.status(500).send('failed: ' + e.message + ' (wait 10 seconds and try again)');
+// B) User-initiated flow: create a session and return the wa.me link
+app.post('/start-session', requireKey, wrap(async (req, res) => {
+  if (!WA_NUMBER) throw new HttpError(500, 'WA_NUMBER env var not set');
+  const sessionId = crypto.randomBytes(8).toString('hex');
+  await db.collection('wa_sessions').insertOne({ _id: sessionId, status: 'pending', createdAt: new Date() });
+  res.json({
+    sessionId,
+    link: `https://wa.me/${cleanPhone(WA_NUMBER)}?text=${encodeURIComponent('VERIFY ' + sessionId)}`,
+  });
+}));
+
+app.get('/session-status/:id', requireKey, wrap(async (req, res) => {
+  const s = await db.collection('wa_sessions').findOne({ _id: req.params.id });
+  res.json({ status: s ? s.status : 'not_found' }); // pending | sent | not_found
+}));
+
+// Verify (phone from flow A, or sessionId from flow B)
+app.post('/verify-otp', requireKey, wrap(async (req, res) => {
+  const key = req.body.sessionId ? String(req.body.sessionId) : cleanPhone(req.body.phone);
+  const code = String(req.body.otp || '').trim();
+  if (!key || !code) throw new HttpError(400, 'phone or sessionId, and otp required');
+
+  const col = db.collection('otps');
+  const rec = await col.findOne({ _id: key });
+  if (!rec || rec.expiresAt < new Date()) throw new HttpError(400, 'OTP expired or not found');
+  if (rec.attempts >= MAX_ATTEMPTS) {
+    await col.deleteOne({ _id: key });
+    throw new HttpError(429, 'Too many wrong attempts. Request a new OTP.');
   }
-});
-
-app.post('/send-otp', auth, async (req, res) => {
-  if (!connected) return res.status(503).json({ error: 'whatsapp not connected' });
-
-  const phone = String(req.body.phone || '').replace(/\D/g, ''); // e.g. 919876543210
-  if (phone.length < 10) return res.status(400).json({ error: 'bad number' });
-
-  const prev = otps.get(phone);
-  if (prev && Date.now() - prev.sentAt < 60000)
-    return res.status(429).json({ error: 'wait a minute' });
-
-  const code = crypto.randomInt(100000, 1000000).toString();
-  otps.set(phone, { code, sentAt: Date.now(), expires: Date.now() + 5 * 60 * 1000, tries: 0 });
-
-  try {
-    await sock.sendMessage(phone + '@s.whatsapp.net', {
-      text: `Your verification code is ${code}. It expires in 5 minutes. Don't share it with anyone.`,
-    });
-    res.json({ ok: true });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'send failed' });
+  if (!safeEqual(hashOtp(code), rec.hash)) {
+    await col.updateOne({ _id: key }, { $inc: { attempts: 1 } });
+    throw new HttpError(400, 'Invalid OTP');
   }
-});
-
-app.post('/verify-otp', auth, (req, res) => {
-  const phone = String(req.body.phone || '').replace(/\D/g, '');
-  const rec = otps.get(phone);
-  if (!rec || rec.expires < Date.now()) return res.status(400).json({ error: 'expired' });
-  if (++rec.tries > 5) {
-    otps.delete(phone);
-    return res.status(429).json({ error: 'too many tries' });
+  await col.deleteOne({ _id: key });
+  if (req.body.sessionId) {
+    await db.collection('wa_sessions').updateOne({ _id: key }, { $set: { status: 'verified' } });
   }
-  if (rec.code !== String(req.body.code)) return res.status(400).json({ error: 'wrong code' });
-  otps.delete(phone);
-  res.json({ verified: true });
-});
+  res.json({ valid: true, phone: rec.phone || null });
+}));
 
-// clean old OTPs every 10 minutes
-setInterval(() => {
-  const now = Date.now();
-  for (const [k, v] of otps) if (v.expires < now) otps.delete(k);
-}, 10 * 60 * 1000);
+// Push notification via FCM (optional)
+app.post('/send-push', requireKey, wrap(async (req, res) => {
+  if (!admin) throw new HttpError(500, 'FIREBASE_SERVICE_ACCOUNT not set');
+  const { fcmToken, title, body, chatId } = req.body;
+  if (!fcmToken) throw new HttpError(400, 'fcmToken required');
+  await admin.messaging().send({
+    token: fcmToken,
+    android: { priority: 'high' },
+    data: { title: title || '', body: body || '', chatId: chatId || '' },
+  });
+  res.json({ success: true });
+}));
 
-// ---------- boot ----------
+process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e));
+
 (async () => {
-  const mongo = new MongoClient(MONGO_URL);
-  await mongo.connect();
-  console.log('MongoDB connected');
-  authCol = mongo.db('whatsapp').collection('auth');
-  app.listen(PORT, () => console.log('API on :' + PORT));
-  start();
-})();
+  await mongoClient.connect();
+  db = mongoClient.db('universchat_otp');
+  await db.collection('otps').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  await db.collection('wa_sessions').createIndex({ createdAt: 1 }, { expireAfterSeconds: 900 });
+
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => {
+    console.log(`Server listening on port ${PORT}`);
+    startWhatsApp().catch((e) => {
+      console.error('WhatsApp start failed:', e.message);
+      scheduleReconnect(10_000);
+    });
+  });
+})().catch((err) => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});
