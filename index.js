@@ -14,6 +14,7 @@ const {
   proto,
   fetchLatestBaileysVersion,
   Browsers,
+  makeCacheableSignalKeyStore,
 } = require('@whiskeysockets/baileys');
 
 // Secrets come ONLY from environment variables (never write them in this file; the repo is public)
@@ -110,6 +111,23 @@ async function useMongoAuthState(collection) {
   };
 }
 
+// ---------- Retry support (fixes "Waiting for this message") ----------
+// When a phone can't decrypt a message it asks the sender to re-send it. Baileys needs getMessage()
+// to find the original, and a retry counter cache, otherwise the phone shows "Waiting for this message".
+const sentStore = new Map(); // message id -> message content
+const rememberSent = (sent) => {
+  if (!sent?.key?.id || !sent.message) return;
+  sentStore.set(sent.key.id, sent.message);
+  if (sentStore.size > 500) sentStore.delete(sentStore.keys().next().value);
+};
+const retryMap = new Map();
+const msgRetryCounterCache = {
+  get: (k) => retryMap.get(k),
+  set: (k, v) => retryMap.set(k, v),
+  del: (k) => retryMap.delete(k),
+  flushAll: () => retryMap.clear(),
+};
+
 // ---------- Sequential send queue (anti-ban pacing) ----------
 const sendQueue = [];
 let processing = false;
@@ -128,7 +146,8 @@ async function processQueue() {
       await sock.sendPresenceUpdate('composing', jid);
       await delay(2000 + Math.floor(Math.random() * 3000));
       await sock.sendPresenceUpdate('paused', jid);
-      await sock.sendMessage(jid, { text });
+      const sent = await sock.sendMessage(jid, { text });
+      rememberSent(sent);
       resolve();
       await delay(4000 + Math.floor(Math.random() * 3000)); // spacing between recipients
     } catch (err) {
@@ -229,11 +248,18 @@ async function startWhatsApp() {
   const version = await pickWaVersion();
   console.log('Using WhatsApp Web version:', version.join('.'));
 
+  const logger = pino({ level: 'error' });
   sock = makeWASocket({
     version,
-    auth: state,
-    logger: pino({ level: 'error' }),
+    auth: {
+      creds: state.creds,
+      keys: makeCacheableSignalKeyStore(state.keys, logger), // faster, more reliable encryption keys
+    },
+    logger,
     browser: Browsers.macOS('Desktop'),
+    msgRetryCounterCache,
+    getMessage: async (key) => sentStore.get(key.id),
+    markOnlineOnConnect: false,
   });
 
   sock.ev.on('creds.update', saveCreds);
